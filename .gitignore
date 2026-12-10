@@ -5,3 +5,6 @@
 *.obj
 *.pdb
 *.ilk
+
+# Allow the intentionally distributed executable at the repository root.
+!/TimeZoneApp.exe

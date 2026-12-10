@@ -5,20 +5,69 @@ opens a fixed-size window with a black background, white text, and a 600 × 400 
 area. The title bar and borders add to the total outer size. No GUI framework or
 third-party libraries are required.
 
+## Try the app without building
+
+The prebuilt `TimeZoneApp.exe` targets **Windows 11 x64 (64-bit Intel or AMD
+PCs)**. Other Windows versions and Windows on ARM have not been verified.
+Native macOS and Linux executables are not provided.
+
+1. On GitHub, choose **Code → Download ZIP** for a version containing the prebuilt
+   `TimeZoneApp.exe`.
+2. Extract the ZIP to a folder on your computer.
+3. Double-click `TimeZoneApp.exe` in the extracted repository's top-level folder.
+
+You do not need CMake, Visual Studio, or a compiler to run the executable. The
+app works offline and needs no administrator privileges for normal use.
+
+The current executable requires the **Microsoft Visual C++ v14 Redistributable
+(x64)**. If it is not already installed, install the latest x64 package from
+[Microsoft's official download page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
+Errors mentioning `MSVCP140.dll`, `VCRUNTIME140.dll`, or `VCRUNTIME140_1.dll`
+usually mean this runtime needs to be installed or updated.
+
+If the downloaded repository contains only source files and no executable,
+choose a version that includes the prebuilt app or follow the build instructions
+below.
+
 ## Clocks
 
-The local clock is always visible on the left, with the time zone name reported
-by Windows above it (or "Local time" if the time zone cannot be identified).
-Select a country and regional location from the dropdown on the right to display
-a second clock with that choice above it. For example, the United States has
-separate choices for New York, Los Angeles, Honolulu, and other locations. Both clocks show 24-hour time with seconds
-and a date, so differences across midnight are visible.
+Both clock panels have the same layout and independent location selections.
+Both start at system local time, with the time zone name reported by Windows
+(or "Local time" if the zone cannot be identified). Click the small **Local**
+button beside either selector to reset that clock to system local time. Choosing
+a location changes only that clock's display; it does not change Windows settings.
+
+Click **Choose location** above either clock to open its dropdown. The dropdown
+starts with seven collapsed continents. Click a continent name or its expand
+button to show its countries. Select a country with one location directly;
+expand a country with multiple locations to choose a city. Selecting a location
+closes the dropdown and shows the country and location above that clock.
+Click the selector again, click outside, or press Escape to dismiss the dropdown
+without changing the selection. Only one dropdown is open at a time.
+
+Type in the dropdown's search field to filter by the beginning of a continent,
+country, or location name, from the first letter to the full name. Matching
+ignores case and accents, and leading or trailing spaces are trimmed. For
+example, `fin` finds Finland, `united` finds countries starting with United, and
+`new y` finds New York. Matching branches expand automatically. Clear the search
+to restore the collapsed continent list. A search with no matches shows a
+message. Each time you reopen a selector, its search is cleared; the chosen
+clock location is kept until you choose another location or click Local.
+
+Use Tab to move focus and the arrow keys to navigate the tree. Left/Right
+collapse or expand branches. Enter in the search field moves focus to the tree;
+Enter on a location chooses it and closes the dropdown. Navigating the tree or
+typing does not change either clock until a location is confirmed.
+
+Both clocks show 24-hour time with seconds and a date. Continent assignments
+follow Unicode CLDR's geographic regions; Central America and the Caribbean are
+included in North America. Antarctica has its own group.
 
 The application samples the system clock once at startup, then calculates the
 current time by adding elapsed milliseconds from Windows' monotonic uptime
 counter. This includes time spent asleep or hibernating. The display refreshes
-about four times per second; refreshes and time zone selections do not fetch
-system time again. If Windows sends a system time change notification, the app
+about four times per second; refreshes, local resets, and time zone selections
+do not fetch system time again. If Windows sends a system time change notification, the app
 takes a new sample. Settings notifications refresh the local time zone without
 resampling the clock. There are no network requests.
 

@@ -25,3 +25,11 @@ Conversions use installed Windows rules, not a bundled IANA rules engine. These
 mappings are intended for present-day clocks, not historical date conversion.
 Windows and CLDR data can change as governments change time zone rules; update
 the operating system and refresh the bundled mapping when needed.
+
+Continent assignments are derived from Unicode CLDR 48 territory containment:
+https://github.com/unicode-org/cldr/blob/release-48/common/supplemental/supplementalData.xml
+This data is covered by the included Unicode License V3. The app uses Africa,
+Asia, Europe, North America, Oceania, and South America geographic groups, with
+Antarctica (AQ) shown separately. Central America and the Caribbean are grouped
+under North America. Each country or territory appears in one geographic group;
+transcontinental countries are not duplicated.

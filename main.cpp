@@ -7,8 +7,8 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <array>
 #include <cwchar>
-#include <cwctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -21,6 +21,10 @@ constexpr int clientHeight = 400;
 constexpr UINT_PTR clockTimer = 1;
 constexpr int zoneSelectorId = 100;
 constexpr int zoneSearchId = 101;
+constexpr int chooseButtonId = 200;
+constexpr int localButtonId = 210;
+constexpr UINT selectZoneMessage = WM_APP + 1;
+constexpr wchar_t dropdownClassName[] = L"CountryDropdownClass";
 
 struct CountryChoice {
     std::wstring label;
@@ -32,7 +36,11 @@ struct CountryChoice {
 struct AppState {
     HWND zoneSelector = nullptr;
     HWND zoneSearch = nullptr;
-    int selectedZone = -1;
+    HWND window = nullptr;
+    HWND dropdown = nullptr;
+    std::array<HWND, 2> chooseButtons{};
+    std::array<int, 2> selectedZones{{-1, -1}}; // -1 means system local time.
+    int openPanel = -1;
     bool rebuildingTree = false;
     HFONT textFont = nullptr;
     HFONT clockFont = nullptr;
@@ -112,6 +120,7 @@ bool StartsWith(const std::wstring& text, const std::wstring& prefix)
 
 bool RebuildCountryTree(AppState& state)
 {
+    if (state.openPanel < 0 || static_cast<size_t>(state.openPanel) >= state.selectedZones.size()) return false;
     wchar_t searchText[129]{};
     GetWindowTextW(state.zoneSearch, searchText, 129);
     std::wstring query = searchText;
@@ -167,7 +176,7 @@ bool RebuildCountryTree(AppState& state)
                 HTREEITEM item = insert(continentItem,
                     country.first + (choice.available ? L"" : L" (unavailable)"),
                     static_cast<LPARAM>(index + 1));
-                if (static_cast<int>(index) == state.selectedZone) selectedItem = item;
+                if (static_cast<int>(index) == state.selectedZones[static_cast<size_t>(state.openPanel)]) selectedItem = item;
             } else {
                 HTREEITEM countryItem = insert(continentItem, country.first, 0);
                 if (!countryItem) continue;
@@ -176,7 +185,7 @@ bool RebuildCountryTree(AppState& state)
                     HTREEITEM item = insert(countryItem,
                         std::wstring(choice.entry->location) + (choice.available ? L"" : L" (unavailable)"),
                         static_cast<LPARAM>(index + 1));
-                    if (static_cast<int>(index) == state.selectedZone) selectedItem = item;
+                    if (static_cast<int>(index) == state.selectedZones[static_cast<size_t>(state.openPanel)]) selectedItem = item;
                 }
                 if (!query.empty()) TreeView_Expand(state.zoneSelector, countryItem, TVE_EXPAND);
             }
@@ -191,51 +200,173 @@ bool RebuildCountryTree(AppState& state)
     return success;
 }
 
+void CloseDropdown(AppState& state, bool restoreFocus)
+{
+    const int panel = state.openPanel;
+    const HWND focus = GetFocus();
+    const bool focusInside = focus == state.dropdown || IsChild(state.dropdown, focus);
+    state.openPanel = -1;
+    ShowWindow(state.dropdown, SW_HIDE);
+    if (restoreFocus && panel >= 0) {
+        SetFocus(state.chooseButtons[static_cast<size_t>(panel)]);
+    } else if (focusInside && GetForegroundWindow() == state.window) {
+        // Never leave keyboard input focused on a hidden search field.
+        SetFocus(state.window);
+    }
+}
+
+void ToggleDropdown(AppState& state, int panel)
+{
+    if (state.openPanel == panel) {
+        CloseDropdown(state, true);
+        return;
+    }
+    state.openPanel = panel;
+    // Reset each newly opened list to continents; the two clock selections remain independent.
+    state.rebuildingTree = true;
+    SetWindowTextW(state.zoneSearch, L"");
+    state.rebuildingTree = false;
+    if (!RebuildCountryTree(state)) {
+        CloseDropdown(state, false);
+        MessageBoxW(state.window, L"Could not update the country list.", L"Error", MB_ICONERROR);
+        return;
+    }
+    SetWindowPos(state.dropdown, HWND_TOP, panel == 0 ? 24 : 326, 98, 250, 278, SWP_SHOWWINDOW);
+    SetFocus(state.zoneSearch);
+}
+
+void CommitTreeChoice(AppState& state, HTREEITEM item)
+{
+    if (!item || state.openPanel < 0) return;
+    TVITEMW info{};
+    info.mask = TVIF_PARAM;
+    info.hItem = item;
+    if (SendMessageW(state.zoneSelector, TVM_GETITEMW, 0, reinterpret_cast<LPARAM>(&info)) && info.lParam > 0) {
+        // Finish the tree's mouse/key handling before hiding its containing dropdown.
+        PostMessageW(state.window, selectZoneMessage, static_cast<WPARAM>(info.lParam - 1), state.openPanel);
+    }
+}
+
+LRESULT CALLBACK DropdownProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCCREATE: {
+        const auto* creation = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
+        return TRUE;
+    }
+    case WM_CREATE: {
+        if (!state) return -1;
+        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
+        state->zoneSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            8, 8, 232, 28, window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(zoneSearchId)), instance, nullptr);
+        state->zoneSelector = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES |
+            TVS_LINESATROOT | TVS_SHOWSELALWAYS,
+            8, 44, 232, 222, window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(zoneSelectorId)), instance, nullptr);
+        if (!state->zoneSearch || !state->zoneSelector) return -1;
+        SendMessageW(state->zoneSearch, EM_SETLIMITTEXT, 128, 0);
+        SendMessageW(state->zoneSearch, EM_SETCUEBANNER, TRUE,
+            reinterpret_cast<LPARAM>(L"Search by name..."));
+        TreeView_SetBkColor(state->zoneSelector, RGB(0, 0, 0));
+        TreeView_SetTextColor(state->zoneSelector, RGB(255, 255, 255));
+        TreeView_SetLineColor(state->zoneSelector, RGB(180, 180, 180));
+        SendMessageW(state->zoneSelector, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
+        for (HWND control : {state->zoneSearch, state->zoneSelector}) {
+            SendMessageW(control, WM_SETFONT,
+                reinterpret_cast<WPARAM>(state->textFont ? state->textFont : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (state && !state->rebuildingTree && state->openPanel >= 0 &&
+            LOWORD(wParam) == zoneSearchId && HIWORD(wParam) == EN_CHANGE) {
+            if (!RebuildCountryTree(*state)) {
+                MessageBoxW(state->window, L"Could not update the country list.", L"Error", MB_ICONERROR);
+            }
+            return 0;
+        }
+        break;
+    case WM_NOTIFY: {
+        if (!state || state->rebuildingTree || state->openPanel < 0) break;
+        const auto* notification = reinterpret_cast<NMHDR*>(lParam);
+        if (notification->idFrom == zoneSelectorId && notification->code == NM_CLICK) {
+            TVHITTESTINFO hit{};
+            GetCursorPos(&hit.pt);
+            ScreenToClient(state->zoneSelector, &hit.pt);
+            HTREEITEM item = TreeView_HitTest(state->zoneSelector, &hit);
+            if (item && (hit.flags & TVHT_ONITEMLABEL)) {
+                if (TreeView_GetChild(state->zoneSelector, item)) {
+                    TreeView_Expand(state->zoneSelector, item, TVE_TOGGLE);
+                } else {
+                    CommitTreeChoice(*state, item);
+                }
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, RGB(255, 255, 255));
+        SetBkColor(dc, RGB(0, 0, 0));
+        return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(window, &paint);
+        return 0;
+    }
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 void PaintClocks(HDC dc, const AppState& state)
 {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
-    DrawLabel(dc, state.textFont, L"Local time", {24, 32, 274, 60}, DT_CENTER);
-    DrawLabel(dc, state.textFont, L"Search countries / locations:", {326, 16, 576, 42}, DT_LEFT);
-
-    // Calculate one shared instant from the startup sample and elapsed time.
     SYSTEMTIME utc{};
-    if (!state.CurrentUtc(utc)) {
-        DrawLabel(dc, state.textFont, L"Time unavailable", {24, 190, 576, 245}, DT_CENTER);
-        return;
-    }
-    const std::wstring localTitle = state.localZoneKnown &&
-        (state.localZone.StandardName[0] || state.localZone.TimeZoneKeyName[0])
-        ? ZoneName(state.localZone) : L"Local time";
-    DrawLabel(dc, state.textFont, localTitle.c_str(), {24, 125, 274, 185}, DT_CENTER | DT_WORDBREAK);
-    SYSTEMTIME local{};
-    if (SystemTimeToTzSpecificLocalTimeEx(state.localZoneKnown ? &state.localZone : nullptr, &utc, &local)) {
-        DrawClock(dc, state, local, 24);
-    } else {
-        DrawLabel(dc, state.textFont, L"Time unavailable", {24, 190, 274, 245}, DT_CENTER);
-    }
-
-    if (state.selectedZone >= 0 && static_cast<size_t>(state.selectedZone) < state.zones.size()) {
-        const auto& choice = state.zones[static_cast<size_t>(state.selectedZone)];
-        const std::wstring& title = choice.label;
-        DrawLabel(dc, state.textFont, title.c_str(), {326, 236, 576, 290}, DT_CENTER | DT_WORDBREAK);
-        SYSTEMTIME selectedTime{};
-        if (choice.available && SystemTimeToTzSpecificLocalTimeEx(&choice.zone, &utc, &selectedTime)) {
-            DrawClock(dc, state, selectedTime, 326, 290);
-        } else {
-            DrawLabel(dc, state.textFont, L"Time unavailable", {326, 300, 576, 345}, DT_CENTER);
+    const bool timeKnown = state.CurrentUtc(utc);
+    for (size_t panel = 0; panel < state.selectedZones.size(); ++panel) {
+        const int left = panel == 0 ? 24 : 326;
+        DrawLabel(dc, state.textFont, panel == 0 ? L"Clock 1" : L"Clock 2",
+            {left, 28, left + 250, 54}, DT_CENTER);
+        const int selection = state.selectedZones[panel];
+        std::wstring title;
+        SYSTEMTIME time{};
+        bool available = false;
+        if (selection < 0) {
+            title = state.localZoneKnown && (state.localZone.StandardName[0] || state.localZone.TimeZoneKeyName[0])
+                ? L"Local time\n" + ZoneName(state.localZone) : L"Local time";
+            available = timeKnown && SystemTimeToTzSpecificLocalTimeEx(
+                state.localZoneKnown ? &state.localZone : nullptr, &utc, &time);
+        } else if (static_cast<size_t>(selection) < state.zones.size()) {
+            const auto& choice = state.zones[static_cast<size_t>(selection)];
+            title = choice.label;
+            available = timeKnown && choice.available &&
+                SystemTimeToTzSpecificLocalTimeEx(&choice.zone, &utc, &time);
         }
-    } else {
-        DrawLabel(dc, state.textFont,
-            state.zones.empty() ? L"Time zones unavailable" : L"Choose a country above to show its clock.",
-            {326, 266, 576, 345}, DT_CENTER | DT_WORDBREAK);
+        DrawLabel(dc, state.textFont, title.c_str(), {left, 125, left + 250, 185}, DT_CENTER | DT_WORDBREAK);
+        if (available) {
+            DrawClock(dc, state, time, left);
+        } else {
+            DrawLabel(dc, state.textFont, L"Time unavailable", {left, 190, left + 250, 245}, DT_CENTER);
+        }
     }
-
-    RECT divider{299, 16, 301, 380};
+    RECT divider{299, 24, 301, 310};
     FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
     DrawLabel(dc, state.textFont,
         state.zoneListComplete ? L"24-hour format | Offline" : L"Some Windows time zones could not be loaded.",
-        {24, 325, 274, 380}, DT_CENTER | DT_WORDBREAK);
+        {24, 345, 576, 380}, DT_CENTER | DT_WORDBREAK);
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -288,30 +419,24 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return a.label < b.label;
         });
 
+        state->window = window;
         const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(window, GWLP_HINSTANCE));
-        state->zoneSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-            326, 46, 250, 28, window,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(zoneSearchId)), instance, nullptr);
-        if (!state->zoneSearch) return -1;
-        SendMessageW(state->zoneSearch, EM_SETLIMITTEXT, 128, 0);
-        SendMessageW(state->zoneSearch, EM_SETCUEBANNER, TRUE,
-            reinterpret_cast<LPARAM>(L"Type the beginning of a name"));
-        state->zoneSelector = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES |
-            TVS_LINESATROOT | TVS_SHOWSELALWAYS,
-            326, 82, 250, 146, window,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(zoneSelectorId)), instance, nullptr);
-        if (!state->zoneSelector) return -1;
-        TreeView_SetBkColor(state->zoneSelector, RGB(0, 0, 0));
-        TreeView_SetTextColor(state->zoneSelector, RGB(255, 255, 255));
-        TreeView_SetLineColor(state->zoneSelector, RGB(180, 180, 180));
-        SendMessageW(state->zoneSelector, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
-        for (HWND control : {state->zoneSearch, state->zoneSelector}) {
-            SendMessageW(control, WM_SETFONT,
-                reinterpret_cast<WPARAM>(state->textFont ? state->textFont : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        for (size_t panel = 0; panel < state->chooseButtons.size(); ++panel) {
+            const int left = panel == 0 ? 24 : 326;
+            state->chooseButtons[panel] = CreateWindowExW(0, L"BUTTON", L"Choose location \u25be",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                left, 62, 186, 30, window,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(chooseButtonId + panel)), instance, nullptr);
+            HWND reset = CreateWindowExW(0, L"BUTTON", L"Local",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                left + 194, 62, 56, 30, window,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(localButtonId + panel)), instance, nullptr);
+            if (!state->chooseButtons[panel] || !reset) return -1;
         }
-        if (!RebuildCountryTree(*state)) return -1;
+        state->dropdown = CreateWindowExW(WS_EX_CONTROLPARENT, dropdownClassName, L"",
+            WS_CHILD | WS_BORDER | WS_CLIPCHILDREN, 24, 98, 250, 278,
+            window, nullptr, instance, state);
+        if (!state->dropdown) return -1;
         if (!SetTimer(window, clockTimer, 250, nullptr)) return -1;
         return 0;
     }
@@ -329,38 +454,50 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     case WM_COMMAND:
-        if (state && state->zoneSelector && LOWORD(wParam) == zoneSearchId && HIWORD(wParam) == EN_CHANGE) {
-            if (!RebuildCountryTree(*state)) {
-                MessageBoxW(window, L"Could not update the country list.", L"Error", MB_ICONERROR);
+        if (state && HIWORD(wParam) == BN_CLICKED) {
+            const int id = LOWORD(wParam);
+            if (id >= chooseButtonId && id < chooseButtonId + 2) {
+                ToggleDropdown(*state, id - chooseButtonId);
+                return 0;
             }
-            return 0;
-        }
-        break;
-    case WM_NOTIFY: {
-        if (!state || state->rebuildingTree) break;
-        const auto* notification = reinterpret_cast<NMHDR*>(lParam);
-        if (notification->idFrom != zoneSelectorId) break;
-        if (notification->code == TVN_SELCHANGEDW) {
-            const auto* change = reinterpret_cast<NMTREEVIEWW*>(lParam);
-            if (change->itemNew.lParam > 0 &&
-                static_cast<size_t>(change->itemNew.lParam) <= state->zones.size()) {
-                state->selectedZone = static_cast<int>(change->itemNew.lParam - 1);
+            if (id >= localButtonId && id < localButtonId + 2) {
+                CloseDropdown(*state, false);
+                state->RefreshLocalZone();
+                state->selectedZones[static_cast<size_t>(id - localButtonId)] = -1;
                 InvalidateRect(window, nullptr, FALSE);
+                return 0;
             }
-            return 0;
-        }
-        if (notification->code == NM_CLICK) {
-            TVHITTESTINFO hit{};
-            GetCursorPos(&hit.pt);
-            ScreenToClient(state->zoneSelector, &hit.pt);
-            HTREEITEM item = TreeView_HitTest(state->zoneSelector, &hit);
-            // Plus/minus buttons already toggle themselves; labels toggle on one click.
-            if (item && (hit.flags & TVHT_ONITEMLABEL) && TreeView_GetChild(state->zoneSelector, item)) {
-                TreeView_Expand(state->zoneSelector, item, TVE_TOGGLE);
-            }
-            return 0;
         }
         break;
+    case selectZoneMessage:
+        if (state && lParam >= 0 && lParam < 2 && static_cast<size_t>(wParam) < state->zones.size()) {
+            state->selectedZones[static_cast<size_t>(lParam)] = static_cast<int>(wParam);
+            CloseDropdown(*state, true);
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    case WM_ACTIVATEAPP:
+        if (state && !wParam && state->dropdown) CloseDropdown(*state, false);
+        break;
+    case WM_DRAWITEM: {
+        if (!state || !lParam) break;
+        const auto* item = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (item->CtlType != ODT_BUTTON) break;
+        FillRect(item->hDC, &item->rcItem, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        FrameRect(item->hDC, &item->rcItem, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        RECT textBounds = item->rcItem;
+        if (item->itemState & ODS_SELECTED) OffsetRect(&textBounds, 1, 1);
+        wchar_t label[64]{};
+        GetWindowTextW(item->hwndItem, label, 64);
+        SetBkMode(item->hDC, TRANSPARENT);
+        SetTextColor(item->hDC, RGB(255, 255, 255));
+        DrawLabel(item->hDC, state->textFont, label, textBounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (item->itemState & ODS_FOCUS) {
+            RECT focus = item->rcItem;
+            InflateRect(&focus, -3, -3);
+            DrawFocusRect(item->hDC, &focus);
+        }
+        return TRUE;
     }
     case WM_TIMER:
         if (wParam == clockTimer) {
@@ -450,6 +587,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
+    WNDCLASSW dropdownClass{};
+    dropdownClass.lpfnWndProc = DropdownProc;
+    dropdownClass.hInstance = instance;
+    dropdownClass.lpszClassName = dropdownClassName;
+    dropdownClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&dropdownClass)) {
+        MessageBoxW(nullptr, L"Could not register the location selector.", L"Error", MB_ICONERROR);
+        return 1;
+    }
+
     // A fixed-size window with a title bar, minimize button, and close button.
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT bounds{0, 0, clientWidth, clientHeight};
@@ -475,9 +622,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     MSG message{};
     int result;
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (state.openPanel >= 0) {
+            const bool insideDropdown = message.hwnd == state.dropdown || IsChild(state.dropdown, message.hwnd);
+            const bool selectorButton = message.hwnd == state.chooseButtons[0] || message.hwnd == state.chooseButtons[1];
+            if ((message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN ||
+                 message.message == WM_MBUTTONDOWN || message.message == WM_NCLBUTTONDOWN) &&
+                !insideDropdown && !selectorButton) {
+                CloseDropdown(state, false);
+            }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
+                CloseDropdown(state, true);
+                continue;
+            }
+            if (insideDropdown && message.message == WM_KEYDOWN && message.wParam == VK_RETURN) {
+                if (message.hwnd == state.zoneSearch) {
+                    SetFocus(state.zoneSelector);
+                } else {
+                    HTREEITEM item = TreeView_GetSelection(state.zoneSelector);
+                    if (item && TreeView_GetChild(state.zoneSelector, item)) {
+                        TreeView_Expand(state.zoneSelector, item, TVE_EXPAND);
+                    } else {
+                        CommitTreeChoice(state, item);
+                    }
+                }
+                continue;
+            }
+        }
         if (!IsDialogMessageW(window, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        if (state.openPanel >= 0) {
+            HWND focus = GetFocus();
+            if (focus != state.dropdown && !IsChild(state.dropdown, focus) &&
+                focus != state.chooseButtons[static_cast<size_t>(state.openPanel)]) {
+                CloseDropdown(state, false);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 #pragma once
 // Country names: IANA tzdb 2026f iso3166.tab (public domain).
-// Windows mapping: Unicode CLDR 48 windowsZones.xml (Unicode License V3).
+// Windows mapping and continents: Unicode CLDR 48 (Unicode License V3).
 // See THIRD_PARTY_NOTICES.md and LICENSE-UNICODE.txt.
 struct CountryZoneEntry {
     const wchar_t* country;
